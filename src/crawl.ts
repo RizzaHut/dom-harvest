@@ -9,6 +9,118 @@ export type ExtractedPageData = {
   image_urls: string[];
 };
 
+class ConcurrentCrawler {
+  private baseURL: string;
+  private pages: Record<string, ExtractedPageData>;
+  private limit: ReturnType<typeof pLimit>;
+  private maxPages: number;
+  private shouldStop: boolean;
+  private allTasks: Set<Promise<void>>;
+  private visited: Set<string>;
+  constructor(baseURL: string, maxConcurrency: number, maxPages: number) {
+    ((this.baseURL = baseURL),
+      (this.pages = {}),
+      (this.limit = pLimit(maxConcurrency)),
+      (this.maxPages = maxPages));
+    this.shouldStop = false;
+    this.allTasks = new Set();
+    this.visited = new Set();
+  }
+
+  private addPageVisit(normalizedURL: string): boolean {
+    if (this.shouldStop) {
+      return false;
+    }
+    if (this.visited.has(normalizedURL)) {
+      return false;
+    }
+    if (this.visited.size >= this.maxPages) {
+      this.shouldStop = true;
+      console.log("Reached maximum number of pages to crawl");
+      return false;
+    }
+    this.visited.add(normalizedURL);
+
+    if (Object.hasOwn(this.pages, normalizedURL)) {
+      return false;
+    }
+    return true;
+  }
+
+  private async getHTML(currentURL: string): Promise<string> {
+    return await this.limit(async () => {
+      try {
+        const res = await fetch(currentURL, {
+          headers: {
+            "User-Agent": "BootCrawler/1.0",
+          },
+        });
+
+        if (res.status >= 400) {
+          console.error(`HTTP Error: ${res.statusText}`);
+          return "";
+        }
+        const contentType = res.headers.get("content-type");
+        if (!contentType || !contentType.includes("text/html")) {
+          console.error("Error: Invalid content type");
+          return "";
+        }
+
+        const htmlBody = await res.text();
+        return htmlBody;
+      } catch (err) {
+        console.error("Unexpected Error");
+        return "";
+      }
+    });
+  }
+
+  private async crawlPage(currentURL: string = this.baseURL): Promise<void> {
+    if (this.shouldStop) {
+      return;
+    }
+
+    const parsedUrl = new URL(this.baseURL);
+    const parsedCurrentUrl = new URL(currentURL);
+
+    if (parsedUrl.hostname !== parsedCurrentUrl.hostname) {
+      return;
+    }
+
+    const normalizedUrl = normalizeURL(parsedCurrentUrl.toString());
+    if (!this.addPageVisit(normalizedUrl)) {
+      return;
+    }
+
+    console.log(`Currently crawling: ${currentURL}`);
+    const currentHtml = await this.getHTML(currentURL);
+    if (!currentHtml) {
+      return;
+    }
+    const data = extractPageData(currentHtml, currentURL);
+    this.pages[normalizedUrl] = data;
+
+    const fetchUrls = [];
+    for (const nextURL of data.outgoing_links) {
+      if (this.shouldStop) {
+        break;
+      }
+      const task = this.crawlPage(nextURL);
+      fetchUrls.push(task);
+      this.allTasks.add(task);
+      task.finally(() => {
+        this.allTasks.delete(task);
+      });
+    }
+    await Promise.all(fetchUrls);
+    return;
+  }
+
+  public async crawl(): Promise<Record<string, ExtractedPageData>> {
+    await this.crawlPage(this.baseURL);
+    return this.pages;
+  }
+}
 
 export function normalizeURL(url: string): string {
   const urlObj = new URL(url.toLowerCase());
@@ -90,4 +202,12 @@ export function extractPageData(
   };
 }
 
-
+export function crawlSiteAsync(
+  baseURL: string = "",
+  maxConcurrency: number = 1,
+  maxPages: number,
+): Promise<Record<string, ExtractedPageData>> {
+  const startCrawl = new ConcurrentCrawler(baseURL, maxConcurrency, maxPages);
+  const resultCrawl = startCrawl.crawl();
+  return resultCrawl;
+}
